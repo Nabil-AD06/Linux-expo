@@ -7,25 +7,26 @@ function filter_by_project(tag, timestamp, record)
         return -1, timestamp, record
     end
 
-    local message = record["message"]
+    -- Read Docker Compose labels directly
+    local actor = record["Actor"]
 
-    if type(message) ~= "string" then
+    if type(actor) ~= "table" then
         return -1, timestamp, record
     end
 
-    -- Escape special Lua pattern characters
-    local escaped_project = project_name:gsub(
-        "([%^%$%(%)%%%.%[%]%*%+%-%?])",
-        "%%%1"
-    )
+    local attributes = actor["Attributes"]
 
-    local pattern =
-        '"com%.docker%.compose%.project"%s*:%s*"' ..
-        escaped_project .. '"'
+    if type(attributes) ~= "table" then
+        return -1, timestamp, record
+    end
 
-    if message:find(pattern) then
+    local event_project =
+        attributes["com.docker.compose.project"]
+
+    if event_project == project_name then
         return 0, timestamp, record
     end
 
     return -1, timestamp, record
 end
+

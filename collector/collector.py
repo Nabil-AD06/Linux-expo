@@ -472,8 +472,7 @@ def collect_linux_host_metrics(fluent):
 
         "cpu_percent": cpu_percent,
 
-        "memory": memory,
-
+        **memory,
         "disks": disks,
 
         "network": network
@@ -733,11 +732,10 @@ def collect_container_metrics(container, fluent):
 
             "cpu_percent": cpu_percent,
 
-            "memory": {
-                "usage_bytes": memory_used,
-                "limit_bytes": memory_limit,
-                "percent": memory_percent
-            }
+            "memory_usage_bytes": memory_used,
+            "memory_raw_usage_bytes": memory_usage,
+            "memory_limit_bytes": memory_limit,
+            "memory_percent": memory_percent
         }
 
         # Send metrics to Fluent Bit

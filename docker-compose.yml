@@ -26,12 +26,18 @@ services:
       - ./fluent-bit/fluent-bit.conf:/fluent-bit/etc/fluent-bit.conf:ro
       - ./fluent-bit/filter_events.lua:/fluent-bit/etc/filter_events.lua:ro
       - /var/run/docker.sock:/var/run/docker.sock
+      - fluent-bit-data:/fluent-bit/data
     environment:
       PROJECT_NAME: ${PROJECT_NAME:?Please specify PROJECT_NAME}
       AGENT_HOST: ${AGENT_HOST:?Please specify AGENT_HOST}
     restart: unless-stopped
     extra_hosts:
       - "host.docker.internal:host-gateway"
+    networks:
+      default: {}
+      taskflow:
+        aliases:
+          - fluent-bit
 
   node-exporter:
     image: prom/node-exporter:v1.9.1
@@ -45,3 +51,11 @@ services:
       - '--path.procfs=/host/proc'
       - '--path.sysfs=/host/sys'
       - '--web.listen-address=:9100'
+      
+volumes:
+  fluent-bit-data:
+
+networks:
+  taskflow:
+    external: true
+    name: taskflow_default
