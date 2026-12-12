@@ -724,7 +724,7 @@ def collect_container_logs(container):
             log_stream = container.logs(
                 stdout=True,
                 stderr=True,
-                since=cursor,
+                since=timestamp_to_ns(cursor) / 1_000_000_000,
                 timestamps=True,
                 follow=True,
                 stream=True
