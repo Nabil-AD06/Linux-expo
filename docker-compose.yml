@@ -12,6 +12,7 @@ services:
       FLUENT_PORT: 24224
     volumes:
       - /var/run/docker.sock:/var/run/docker.sock
+      - collector-data:/data
     depends_on:
       - fluent-bit
       - node-exporter
@@ -51,8 +52,9 @@ services:
       - '--path.procfs=/host/proc'
       - '--path.sysfs=/host/sys'
       - '--web.listen-address=:9100'
-      
+
 volumes:
+  collector-data:
   fluent-bit-data:
 
 networks:

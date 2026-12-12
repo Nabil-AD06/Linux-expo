@@ -2,7 +2,10 @@ import os
 import docker
 import time
 import threading
+import uuid
+import json
 import re
+import hashlib
 import urllib.request
 from datetime import datetime, timezone
 from fluent import sender
@@ -38,6 +41,144 @@ EXCLUDED_CONTAINERS = {
 # Project to monitor
 PROJECT_NAME = os.getenv("PROJECT_NAME", "").strip()
 
+# =====================================================
+# PERSISTENT LOG CURSORS
+# =====================================================
+
+STATE_FILE = os.getenv("COLLECTOR_STATE_FILE", "/data/state.json")
+
+log_cursors = {}
+state_lock = threading.Lock()
+state_save_lock = threading.Lock()
+
+
+def timestamp_to_ns(timestamp):
+    """Convert a Docker RFC3339 timestamp to integer nanoseconds."""
+    match = re.fullmatch(
+        r"(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2})"
+        r"(?:\.(\d{1,9}))?(Z|[+-]\d{2}:\d{2})",
+        timestamp
+    )
+    if not match:
+        raise ValueError(f"Unsupported Docker timestamp: {timestamp}")
+
+    whole_seconds, fraction, timezone_suffix = match.groups()
+    suffix = "+00:00" if timezone_suffix == "Z" else timezone_suffix
+    dt = datetime.fromisoformat(whole_seconds + suffix)
+    fractional_ns = int((fraction or "").ljust(9, "0") or "0")
+    return int(dt.timestamp()) * 1_000_000_000 + fractional_ns
+
+
+def ns_to_docker_timestamp(timestamp_ns):
+    """Format integer nanoseconds as a UTC RFC3339Nano timestamp."""
+    seconds, nanoseconds = divmod(int(timestamp_ns), 1_000_000_000)
+    dt = datetime.fromtimestamp(seconds, timezone.utc)
+    return f"{dt.strftime('%Y-%m-%dT%H:%M:%S')}.{nanoseconds:09d}Z"
+
+
+def load_state():
+    global log_cursors
+
+    try:
+        if not os.path.exists(STATE_FILE):
+            print("[STATE] No previous state found.")
+            return
+
+        with open(STATE_FILE, "r", encoding="utf-8") as file:
+            state = json.load(file)
+
+        loaded = state.get("log_cursors", {})
+        normalized = {}
+
+        for container_id, cursor in loaded.items():
+            # Migrate cursors written by the earlier seconds-based version.
+            if isinstance(cursor, (int, float)):
+                cursor = ns_to_docker_timestamp(int(cursor * 1_000_000_000))
+            elif isinstance(cursor, str):
+                timestamp_to_ns(cursor)  # Validate stored timestamp.
+            else:
+                continue
+
+            normalized[container_id] = cursor
+
+        with state_lock:
+            log_cursors = normalized
+
+        print(f"[STATE] Loaded {len(log_cursors)} log cursors.")
+
+    except (json.JSONDecodeError, OSError, ValueError, TypeError) as error:
+        print(f"[STATE] Unable to load state: {error}")
+
+
+def save_state():
+    directory = os.path.dirname(STATE_FILE) or "."
+
+    try:
+        os.makedirs(directory, exist_ok=True)
+
+        # Serialize file writes: several container workers may save concurrently.
+        with state_save_lock:
+            with state_lock:
+                state_snapshot = {"log_cursors": dict(log_cursors)}
+
+            temp_file = STATE_FILE + ".tmp"
+            with open(temp_file, "w", encoding="utf-8") as file:
+                json.dump(state_snapshot, file, indent=4)
+                file.flush()
+                os.fsync(file.fileno())
+
+            os.replace(temp_file, STATE_FILE)
+
+    except OSError as error:
+        print(f"[STATE] Unable to save state: {error}")
+
+
+def initialize_container_cursor(container_id):
+    is_new = False
+
+    with state_lock:
+        if container_id not in log_cursors:
+            # First observation: start now, never replay pre-installation logs.
+            log_cursors[container_id] = ns_to_docker_timestamp(time.time_ns())
+            is_new = True
+
+        cursor = log_cursors[container_id]
+
+    if is_new:
+        save_state()
+        print(f"[CURSOR] Initialized for container: {container_id}")
+
+    return cursor
+
+
+def update_container_cursor(container_id, docker_timestamp):
+    try:
+        new_ns = timestamp_to_ns(docker_timestamp)
+
+        with state_lock:
+            current = log_cursors.get(container_id)
+            current_ns = timestamp_to_ns(current) if current else 0
+
+            if new_ns <= current_ns:
+                return
+
+            log_cursors[container_id] = docker_timestamp
+
+        save_state()
+
+    except (ValueError, TypeError) as error:
+        print(f"[CURSOR] Invalid Docker timestamp: {error}")
+
+
+# =====================================================
+# MONITORING SESSION
+# =====================================================
+SESSION_ID = str(uuid.uuid4())
+SESSION_STARTED_AT = datetime.now(timezone.utc).isoformat()
+print(f"[SESSION] ID: {SESSION_ID}")
+print(f"[SESSION] Started at: {SESSION_STARTED_AT}")
+SESSION_STARTED_AT_TS = time.time()
+
 if not PROJECT_NAME:
     raise RuntimeError(
         "PROJECT_NAME is required. "
@@ -61,18 +202,23 @@ previous_host_metrics = {}
 # =====================================================
 
 def send_to_fluent(fluent, record):
-
-    with sender_lock:
-
-        success = fluent.emit("record", record)
+    try:
+        with sender_lock:
+            success = fluent.emit("record", record)
 
         if not success:
             print(
                 f"[ERROR] Fluent Bit transmission failed: "
                 f"{fluent.last_error}"
             )
-            
-# =====================================================
+
+        return bool(success)
+
+    except Exception as error:
+        print(f"[ERROR] Fluent Bit emission raised an exception: {error}")
+        return False
+
+
 # FLUENT SENDERS
 # =====================================================
 
@@ -466,15 +612,15 @@ def collect_linux_host_metrics(fluent):
     # Build the final event
     record = {
         "timestamp": datetime.now(timezone.utc).isoformat(),
+        "event_id": str(uuid.uuid4()),
+        "session_id": SESSION_ID,
+        "session_started_at": SESSION_STARTED_AT,
         "source": "linux_host",
         "component": "host",
         "metric_type": "host_resource_usage",
-
         "cpu_percent": cpu_percent,
-
         **memory,
         "disks": disks,
-
         "network": network
     }
 
@@ -483,36 +629,67 @@ def collect_linux_host_metrics(fluent):
 
     print("[INFO] Linux host metrics sent to Fluent Bit.")
 
-
 # =====================================================
 # DOCKER LOG TRANSMISSION
 # =====================================================
 
-def send_log(
-    container_id,
-    container_name,
-    image,
-    stream,
-    log
-):
+def generate_log_event_id(container_id, docker_timestamp, log):
+    """Deterministic ID for a Docker log record."""
+    raw_id = f"{container_id}|{docker_timestamp}|{log}"
+    return hashlib.sha256(raw_id.encode("utf-8")).hexdigest()
 
+
+def parse_docker_log_line(raw_line):
+    """
+    Parse one line returned by Docker with timestamps=True.
+    The Docker logs endpoint combines stdout and stderr, so the stream
+    is intentionally named 'combined' rather than guessed.
+    """
+    if isinstance(raw_line, bytes):
+        line = raw_line.decode("utf-8", errors="replace")
+    else:
+        line = str(raw_line)
+
+    line = line.rstrip("\r")
+    match = re.match(
+        r"^(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}"
+        r"(?:\.\d{1,9})?(?:Z|[+-]\d{2}:\d{2})) (.*)$",
+        line
+    )
+
+    if not match:
+        return None, line
+
+    return match.group(1), match.group(2)
+
+
+def send_log(container_id, container_name, image, log, docker_timestamp):
     record = {
-        "timestamp": datetime.now(timezone.utc).isoformat(),
-
+        "timestamp": docker_timestamp,
+        "event_id": generate_log_event_id(
+            container_id,
+            docker_timestamp,
+            log
+        ),
+        "session_id": SESSION_ID,
+        "session_started_at": SESSION_STARTED_AT,
         "source": "docker",
         "component": "container",
         "event_type": "container_log",
-
         "container_id": container_id,
         "container_name": container_name,
         "image": image,
-
-        "stream": stream,
+        "stream": "combined",
         "log": log
     }
 
-    send_to_fluent(fluent_logs, record)
+    sent = send_to_fluent(fluent_logs, record)
 
+    # Advance only after Fluent Bit accepted the record.
+    if sent:
+        update_container_cursor(container_id, docker_timestamp)
+
+    return sent
 
 
 # =====================================================
@@ -520,21 +697,16 @@ def send_log(
 # =====================================================
 
 def collect_container_logs(container):
-
     container_id = container.id
     container_name = container.name
+    cursor = initialize_container_cursor(container_id)
 
     while True:
-
         try:
-            # Refresh container information
             container.reload()
 
-            # Stop if the container is no longer running
             if container.status != "running":
-                print(
-                    f"[LOGS] Container stopped: {container_name}"
-                )
+                print(f"[LOGS] Container stopped: {container_name}")
                 return
 
             image = (
@@ -544,79 +716,94 @@ def collect_container_logs(container):
             )
 
             print(
-                f"[LOGS] Connecting to logs: {container_name}"
+                f"[LOGS] Reading Docker logs for {container_name} "
+                f"from cursor {cursor}"
             )
 
-            # Attach to future stdout/stderr output
-            log_stream = container.attach(
-                stream=True,
-                logs=False,
+            # First observation starts at now; reconnect uses persisted cursor.
+            log_stream = container.logs(
                 stdout=True,
                 stderr=True,
-                demux=True
+                since=cursor,
+                timestamps=True,
+                follow=True,
+                stream=True
             )
 
-            for stdout, stderr in log_stream:
+            pending = b""
 
-                if stdout:
-                    log_message = stdout.decode(
-                        "utf-8",
-                        errors="replace"
-                    ).strip()
+            for chunk in log_stream:
+                if not chunk:
+                    continue
 
-                    if log_message:
-                        send_log(
-                            container_id,
-                            container_name,
-                            image,
-                            "stdout",
-                            log_message
+                if isinstance(chunk, str):
+                    chunk = chunk.encode("utf-8", errors="replace")
+
+                pending += chunk
+
+                # Stream chunks are not guaranteed to end at line boundaries.
+                while b"\n" in pending:
+                    raw_line, pending = pending.split(b"\n", 1)
+                    docker_timestamp, log_message = parse_docker_log_line(raw_line)
+
+                    if docker_timestamp is None:
+                        if log_message:
+                            print(
+                                f"[LOGS] Ignoring unparsed Docker log line "
+                                f"from {container_name}: {log_message[:160]}"
+                            )
+                        continue
+
+                    if not send_log(
+                        container_id,
+                        container_name,
+                        image,
+                        log_message,
+                        docker_timestamp
+                    ):
+                        raise RuntimeError(
+                            "Fluent Bit did not accept the log event"
                         )
 
-                if stderr:
-                    log_message = stderr.decode(
-                        "utf-8",
-                        errors="replace"
-                    ).strip()
+                    if timestamp_to_ns(docker_timestamp) > timestamp_to_ns(cursor):
+                        cursor = docker_timestamp
 
-                    if log_message:
-                        send_log(
-                            container_id,
-                            container_name,
-                            image,
-                            "stderr",
-                            log_message
+            # Process a final line if Docker closes without a trailing newline.
+            if pending:
+                docker_timestamp, log_message = parse_docker_log_line(pending)
+                if docker_timestamp is not None:
+                    if not send_log(
+                        container_id,
+                        container_name,
+                        image,
+                        log_message,
+                        docker_timestamp
+                    ):
+                        raise RuntimeError(
+                            "Fluent Bit did not accept the final log event"
                         )
 
-            # Stream ended: check whether container is still running
+                    if timestamp_to_ns(docker_timestamp) > timestamp_to_ns(cursor):
+                        cursor = docker_timestamp
+
             container.reload()
 
             if container.status != "running":
-                print(
-                    f"[LOGS] Container stopped: {container_name}"
-                )
+                print(f"[LOGS] Container stopped: {container_name}")
                 return
 
             print(
-                f"[WARNING] Log stream interrupted for "
-                f"{container_name}. Reconnecting..."
+                f"[WARNING] Log stream ended for {container_name}; reconnecting..."
             )
-
-            time.sleep(3)
+            time.sleep(2)
 
         except docker.errors.NotFound:
-            print(
-                f"[LOGS] Container no longer exists: {container_name}"
-            )
+            print(f"[LOGS] Container no longer exists: {container_name}")
             return
 
         except Exception as error:
-            print(
-                f"[ERROR] Log collection failed for "
-                f"{container_name}: {error}"
-            )
-
-            time.sleep(5)
+            print(f"[ERROR] Log collection failed for {container_name}: {error}")
+            time.sleep(3)
 
 
 # =====================================================
@@ -722,16 +909,15 @@ def collect_container_metrics(container, fluent):
 
         record = {
             "timestamp": datetime.now(timezone.utc).isoformat(),
-
+            "event_id": str(uuid.uuid4()),
+            "session_id": SESSION_ID,
+            "session_started_at": SESSION_STARTED_AT,
             "source": "docker",
             "component": "container",
             "metric_type": "container_resource_usage",
-
             "container_id": container_id,
             "container_name": container_name,
-
             "cpu_percent": cpu_percent,
-
             "memory_usage_bytes": memory_used,
             "memory_raw_usage_bytes": memory_usage,
             "memory_limit_bytes": memory_limit,
@@ -871,7 +1057,8 @@ def main():
     print("=" * 55)
 
     print(f"[INFO] Monitoring project: {PROJECT_NAME}")
-
+    # Load saved cursors before starting collection
+    load_state()
     # Connect to Docker Engine
     try:
         client = docker.DockerClient(
