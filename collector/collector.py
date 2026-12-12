@@ -47,6 +47,20 @@ PROJECT_NAME = os.getenv("PROJECT_NAME", "").strip()
 
 STATE_FILE = os.getenv("COLLECTOR_STATE_FILE", "/data/state.json")
 
+def load_or_create_session():
+    try:
+        with open(STATE_FILE, "r", encoding="utf-8") as file:
+            session = json.load(file).get("session") or {}
+    except (OSError, ValueError):
+        session = {}
+
+    if session.get("project") == PROJECT_NAME and session.get("id"):
+        return session["id"], session["started_at"], False
+
+    return str(uuid.uuid4()), datetime.now(timezone.utc).isoformat(), True
+
+SESSION_ID, SESSION_STARTED_AT, SESSION_IS_NEW = load_or_create_session()
+
 log_cursors = {}
 state_lock = threading.Lock()
 state_save_lock = threading.Lock()
@@ -78,6 +92,9 @@ def ns_to_docker_timestamp(timestamp_ns):
 
 def load_state():
     global log_cursors
+    if SESSION_IS_NEW:
+        print("[STATE] New session: cursors reset.")
+        return
 
     try:
         if not os.path.exists(STATE_FILE):
@@ -119,7 +136,10 @@ def save_state():
         # Serialize file writes: several container workers may save concurrently.
         with state_save_lock:
             with state_lock:
-                state_snapshot = {"log_cursors": dict(log_cursors)}
+                state_snapshot = {
+                    "session": {"id": SESSION_ID, "started_at": SESSION_STARTED_AT, "project": PROJECT_NAME},
+                    "log_cursors": dict(log_cursors)
+                }
 
             temp_file = STATE_FILE + ".tmp"
             with open(temp_file, "w", encoding="utf-8") as file:
@@ -173,8 +193,6 @@ def update_container_cursor(container_id, docker_timestamp):
 # =====================================================
 # MONITORING SESSION
 # =====================================================
-SESSION_ID = str(uuid.uuid4())
-SESSION_STARTED_AT = datetime.now(timezone.utc).isoformat()
 print(f"[SESSION] ID: {SESSION_ID}")
 print(f"[SESSION] Started at: {SESSION_STARTED_AT}")
 SESSION_STARTED_AT_TS = time.time()
@@ -614,6 +632,7 @@ def collect_linux_host_metrics(fluent):
         "timestamp": datetime.now(timezone.utc).isoformat(),
         "event_id": str(uuid.uuid4()),
         "session_id": SESSION_ID,
+        "project_id": PROJECT_NAME,
         "session_started_at": SESSION_STARTED_AT,
         "source": "linux_host",
         "component": "host",
@@ -672,6 +691,7 @@ def send_log(container_id, container_name, image, log, docker_timestamp):
             log
         ),
         "session_id": SESSION_ID,
+        "project_id": PROJECT_NAME,
         "session_started_at": SESSION_STARTED_AT,
         "source": "docker",
         "component": "container",
@@ -724,7 +744,7 @@ def collect_container_logs(container):
             log_stream = container.logs(
                 stdout=True,
                 stderr=True,
-                since=cursor,
+                since=int(timestamp_to_ns(cursor) // 1_000_000_000),
                 timestamps=True,
                 follow=True,
                 stream=True
@@ -911,6 +931,7 @@ def collect_container_metrics(container, fluent):
             "timestamp": datetime.now(timezone.utc).isoformat(),
             "event_id": str(uuid.uuid4()),
             "session_id": SESSION_ID,
+            "project_id": PROJECT_NAME,
             "session_started_at": SESSION_STARTED_AT,
             "source": "docker",
             "component": "container",
@@ -1059,6 +1080,7 @@ def main():
     print(f"[INFO] Monitoring project: {PROJECT_NAME}")
     # Load saved cursors before starting collection
     load_state()
+    save_state()
     # Connect to Docker Engine
     try:
         client = docker.DockerClient(
