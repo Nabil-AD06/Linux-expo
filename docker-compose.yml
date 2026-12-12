@@ -31,6 +31,7 @@ services:
     environment:
       PROJECT_NAME: ${PROJECT_NAME:?Please specify PROJECT_NAME}
       AGENT_HOST: ${AGENT_HOST:?Please specify AGENT_HOST}
+      COLLECTOR_TOKEN: ${COLLECTOR_TOKEN:?Please specify COLLECTOR_TOKEN}
     restart: unless-stopped
     extra_hosts:
       - "host.docker.internal:host-gateway"
